@@ -399,11 +399,16 @@ def _fold(text):
 
 
 def _title_relevance(query, title):
-    """0.0-1.0 match of the names lowercased, normalized or folded, looser forms scoring less."""
+    """0.0-1.0 match of the names lowercased, normalized or folded.
+
+    A looser form matches as well as the names as written, so names that differ only in
+    punctuation or accents tie, and TMDB's order of them stands. TMDB can list a sparse duplicate
+    of a show whose name is spelt as in the folder ("Chef!" beside "Chef").
+    """
     q = query.lower()
     t = title.lower()
-    forms = ((q, t, 1.0), (_normalize(q), _normalize(t), 0.99), (_fold(q), _fold(t), 0.98))
-    return max((weight * _title_match(a, b) for a, b, weight in forms if a and b), default=0.0)
+    forms = ((q, t), (_normalize(q), _normalize(t)), (_fold(q), _fold(t)))
+    return max((_title_match(a, b) for a, b in forms if a and b), default=0.0)
 
 
 def _title_match(q, t):
