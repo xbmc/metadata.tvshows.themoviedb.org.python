@@ -2,11 +2,12 @@
 
 """TMDB API v3 client."""
 
+import time
 from collections import OrderedDict
 from urllib.parse import urlencode
 
 from lib import log
-from lib.api.request import get_json
+from lib.api.request import RequestFailed, get_json
 from lib.config import API_HEADERS, CACHE_LIMIT, TMDB_API_KEY
 
 _BASE = 'https://api.themoviedb.org/3'
@@ -16,8 +17,15 @@ _HEADERS = dict(API_HEADERS, **{'Accept-Encoding': 'gzip'})
 _MAX_APPENDS = 20
 # soaps credit hundreds, aggregate fallback thousands
 _MAX_CAST = 200
-# {show_id: {'show': dict, 'episodes': {(s,e): dict}, 'episodes_complete': bool}}
+# {show_id: {'show': dict, 'episodes': {(s,e): dict}, 'seasons_fetched': set,
+#             'episodes_complete': bool, 'used': time}}
+# 'episodes' holds whole seasons: those in 'seasons_fetched'
 _cache = OrderedDict()
+# shows whose episodes an interpreter keeps, and seconds it keeps them unused. Kodi's reworked
+# video scanner looks up to 8 shows ahead of the one it adds (16 when so set), each listing its
+# episodes before the scan asks for those of the show before it: more than that are kept.
+_EPISODES_KEPT = 20
+_EPISODES_TTL = 15 * 60
 _img_base = ''
 
 
@@ -27,11 +35,40 @@ def get_image_base():
     if not _img_base:
         url = '{}{}?{}'.format(_BASE, '/configuration',
                                urlencode({'api_key': TMDB_API_KEY}))
-        data = get_json(url, _HEADERS, 'TMDB GET /configuration') or {}
+        try:
+            data = get_json(url, _HEADERS, 'TMDB GET /configuration') or {}
+        except RequestFailed:
+            # TMDB's documented base below loses nothing, so the call goes on
+            data = {}
         _img_base = ((data.get('images') or {}).get('secure_base_url')
                      or 'https://image.tmdb.org/t/p/')
         log.debug('TMDB image base: {}'.format(_img_base))
     return _img_base
+
+
+def _touch(show_id):
+    """Mark a cached show used now, and the most recently used."""
+    entry = _cache.get(show_id)
+    if entry is not None:
+        entry['used'] = time.time()
+        _cache.move_to_end(show_id)
+
+
+def evict_episodes():
+    """Drop the episodes of shows unused for a while, and of all but the most recently used.
+
+    Shows are evicted by age and count, not when another show's details are asked for: Kodi can
+    run a show's calls on any of several interpreters, each with its own cache.
+    """
+    now = time.time()
+    with_episodes = [show_id for show_id, entry in _cache.items() if 'episodes' in entry]
+    for i, show_id in enumerate(reversed(with_episodes)):
+        entry = _cache[show_id]
+        if i >= _EPISODES_KEPT or now - entry.get('used', 0) > _EPISODES_TTL:
+            del entry['episodes']
+            entry.pop('seasons_fetched', None)
+            entry.pop('episodes_complete', None)
+            log.debug('cache evict episodes of show {}'.format(show_id))
 
 
 def _top_role(member):
@@ -95,7 +132,7 @@ class TmdbApi:
         show_id = str(show_id)
         cached = _cache.get(show_id, {}).get('show')
         if cached:
-            _cache.move_to_end(show_id)
+            _touch(show_id)
             return cached
 
         # Evict oldest shows beyond limit
@@ -120,13 +157,19 @@ class TmdbApi:
             if en and en.get('overview'):
                 show['overview'] = en['overview']
 
+        # A request that fails raises RequestFailed, so only a whole show is cached
         self._attach_season_data(show)
         self._set_series_cast(show_id, show)
         _cache.setdefault(show_id, {})['show'] = show
+        _touch(show_id)
         return show
 
     def _set_series_cast(self, show_id, show):
-        """Show cast from the season regulars, or the whole run if none exist."""
+        """Show cast from the season regulars, or the whole run if none exist.
+
+        The seasons' credits came back, or the call failed before this, so an empty list means
+        the show has no regulars, not that their request failed.
+        """
         cast = _season_regulars(show)
         if not cast:
             cast = self._aggregate_cast(show_id)
@@ -168,6 +211,7 @@ class TmdbApi:
                 'include_image_language': self._img_lang,
             })
             if not data:
+                # 404: the show is gone; a failure raises RequestFailed instead
                 continue
             for snum in batch:
                 images = data.get('season/{}/images'.format(snum))
@@ -177,11 +221,17 @@ class TmdbApi:
                 if credits:
                     season_map[snum]['credits'] = credits
 
-    def prefetch_episodes(self, show_id):
-        """Pre-fetch the show's episodes, again on a later call if a season failed."""
+    def prefetch_episodes(self, show_id, seasons=None):
+        """Pre-fetch the show's episodes, of the seasons given or of all. Seasons the show hasn't
+        don't count: if it has none of them, all.
+
+        Only whole seasons are kept: a request that fails raises RequestFailed, nothing of it is
+        kept, and the next call asks again.
+        """
         show_id = str(show_id)
-        entry = _cache.setdefault(show_id, {})
+        entry = _cache.get(show_id, {})
         if entry.get('episodes_complete'):
+            _touch(show_id)
             return
 
         show = entry.get('show')
@@ -194,17 +244,27 @@ class TmdbApi:
             s.get('season_number', 0) for s in show.get('seasons', [])
             if not s.get('stub')
         ]
+        entry = _cache.setdefault(show_id, {})
+        fetched = entry.get('seasons_fetched', set())
+        wanted = [n for n in season_nums if seasons and n in seasons] or season_nums
+        missing = [n for n in wanted if n not in fetched]
 
-        all_seasons = self._fetch_all_seasons(show_id, season_nums)
-        episodes = self._fetch_episode_extras(
-            show_id, season_nums, all_seasons
-        )
+        if missing:
+            all_seasons = self._fetch_all_seasons(show_id, missing)
+            episodes = self._fetch_episode_extras(
+                show_id, missing, all_seasons
+            )
 
-        if not self._is_english:
-            self._episode_lang_fallback(show_id, episodes)
+            if not self._is_english:
+                self._episode_lang_fallback(show_id, episodes)
 
-        entry['episodes'] = episodes
-        entry['episodes_complete'] = len(all_seasons) == len(season_nums)
+            entry = _cache.setdefault(show_id, {})
+            entry.setdefault('episodes', {}).update(episodes)
+            # A season TMDB left out of an answer has nothing to fetch: a failure raised instead
+            entry['seasons_fetched'] = fetched | set(missing)
+        entry['episodes_complete'] = all(n in entry.get('seasons_fetched', ()) for n in season_nums)
+        _touch(show_id)
+        evict_episodes()
 
     def _fetch_all_seasons(self, show_id, season_nums):
         """Phase 1: Fetch full season data via show endpoint appends."""
@@ -218,8 +278,10 @@ class TmdbApi:
                 ),
             })
             if not data:
+                # 404: the show is gone; a failure raises RequestFailed instead
                 continue
             for snum in batch:
+                # TMDB leaves out a season it hasn't, such as an episode group's stub
                 sd = data.get('season/{}'.format(snum))
                 if sd:
                     result[snum] = sd
@@ -250,7 +312,12 @@ class TmdbApi:
                 'append_to_response': ','.join(appends),
                 'include_image_language': self._img_lang,
             }
-            data = self._get('/tv/{}'.format(show_id), params)
+            try:
+                data = self._get('/tv/{}'.format(show_id), params)
+            except RequestFailed:
+                # the guide itself is whole: each of these episodes' details asks for its own
+                # images and IDs, and fails if it can't get them
+                data = None
 
             for snum, en, base in batch:
                 ep = dict(base)
@@ -283,6 +350,7 @@ class TmdbApi:
                 {'language': 'en-US'}
             )
             if not en:
+                # 404; a failure raises RequestFailed instead
                 continue
             for en_ep in en.get('episodes', []):
                 enum = en_ep.get('episode_number', 0)
@@ -297,8 +365,13 @@ class TmdbApi:
                     ep['overview'] = en_ep['overview']
 
     def get_episode(self, show_id, season_num, episode_num):
-        """Cache-first episode read, one API call on a miss or a failed prefetch batch."""
+        """Cache-first episode read, one API call on a miss or a failed prefetch batch.
+
+        A miss, on an interpreter that didn't list the show, asks for the episode alone: in a
+        scan's replay that cost fewer requests than fetching the show's guide or the season.
+        """
         show_id = str(show_id)
+        _touch(show_id)
         cached = _cache.get(show_id, {}).get('episodes', {}).get(
             (season_num, episode_num)
         )
@@ -315,26 +388,36 @@ class TmdbApi:
             }
         )
         if not data:
+            # 404: no such episode, or no images and IDs for it
             return cached
         if cached:
             del cached['_retry']
             cached['images'] = data.get('images', {})
             cached['external_ids'] = data.get('external_ids', {})
             return cached
-        entry = _cache.setdefault(show_id, {})
-        entry.setdefault('episodes', {})[(season_num, episode_num)] = data
+        # Not kept: 'episodes' holds only whole seasons, which getepisodelist would otherwise
+        # take this one's for
         return data
 
-    def get_cached_episodes(self, show_id):
-        """All cached episodes for iteration. Empty dict if not prefetched."""
-        return _cache.get(str(show_id), {}).get('episodes', {})
+    def get_cached_episodes(self, show_id, seasons=None):
+        """Cached episodes for iteration, of the seasons given or of all. Seasons the show hasn't
+        don't count: if it has none of them, all. Empty dict if not prefetched."""
+        entry = _cache.get(str(show_id), {})
+        episodes = entry.get('episodes', {})
+        wanted = set(seasons or ()) & entry.get('seasons_fetched', set())
+        if wanted:
+            return {key: ep for key, ep in episodes.items() if key[0] in wanted}
+        return episodes
 
     def get_episode_group(self, group_id):
         """Fetch alternate episode ordering."""
         return self._get('/tv/episode_group/{}'.format(group_id), {})
 
     def _get(self, path, params):
-        """GET a TMDB endpoint, returning parsed JSON or None if it failed."""
+        """GET a TMDB endpoint: parsed JSON, or None for a 404.
+
+        Raises RequestFailed when the request fails, after one retry.
+        """
         query = dict(params, api_key=TMDB_API_KEY)
         url = '{}{}?{}'.format(_BASE, path, urlencode(query))
         log.debug('TMDB GET {}'.format(path))
