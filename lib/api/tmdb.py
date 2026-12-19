@@ -196,9 +196,12 @@ class TmdbApi:
         ]
 
         all_seasons = self._fetch_all_seasons(show_id, season_nums)
-        episodes = self._fetch_episode_extras(
-            show_id, season_nums, all_seasons
-        )
+        # images and external_ids come in get_episode, only for the episodes Kodi asks for
+        episodes = {}
+        for snum in season_nums:
+            for e in all_seasons.get(snum, {}).get('episodes', []):
+                if 'episode_number' in e:
+                    episodes[(snum, e['episode_number'])] = dict(e, _need_extras=True)
 
         if not self._is_english:
             self._episode_lang_fallback(show_id, episodes)
@@ -225,48 +228,38 @@ class TmdbApi:
                     result[snum] = sd
         return result
 
-    def _fetch_episode_extras(self, show_id, season_nums, all_seasons):
-        """Phase 2: Fetch episode images and external_ids, marking a failed batch for retry."""
-        episodes = {}
-        pending = []
-        for snum in season_nums:
-            sd = all_seasons.get(snum)
-            if not sd:
-                continue
-            for e in sd.get('episodes', []):
-                if 'episode_number' in e:
-                    pending.append((snum, e['episode_number'], e))
+    def _fetch_episode_extras(self, show_id, episodes, key):
+        """Images and external_ids for an episode and the next ones still without them.
 
-        per_call = _MAX_APPENDS // 2
-        for i in range(0, len(pending), per_call):
-            batch = pending[i:i + per_call]
-            appends = []
-            for snum, en, _ in batch:
-                prefix = 'season/{}/episode/{}'.format(snum, en)
-                appends.extend([prefix + '/images', prefix + '/external_ids'])
+        Kodi asks for a show's episodes in file order, so the following ones are
+        likely to be asked for next.
+        """
+        pending = sorted(k for k, ep in episodes.items()
+                         if ep.get('_need_extras') and k >= key)
+        batch = pending[:_MAX_APPENDS // 2]
+        appends = []
+        for snum, en in batch:
+            prefix = 'season/{}/episode/{}'.format(snum, en)
+            appends.extend([prefix + '/images', prefix + '/external_ids'])
 
-            params = {
-                'language': self._lang,
-                'append_to_response': ','.join(appends),
-                'include_image_language': self._img_lang,
-            }
-            data = self._get('/tv/{}'.format(show_id), params)
+        data = self._get('/tv/{}'.format(show_id), {
+            'language': self._lang,
+            'append_to_response': ','.join(appends),
+            'include_image_language': self._img_lang,
+        })
+        if data is None:
+            return
 
-            for snum, en, base in batch:
-                ep = dict(base)
-                if data is None:
-                    ep['_retry'] = True
-                else:
-                    prefix = 'season/{}/episode/{}'.format(snum, en)
-                    img = data.get(prefix + '/images')
-                    ext = data.get(prefix + '/external_ids')
-                    if img:
-                        ep['images'] = img
-                    if ext:
-                        ep['external_ids'] = ext
-                episodes[(snum, en)] = ep
-
-        return episodes
+        for snum, en in batch:
+            ep = episodes[(snum, en)]
+            del ep['_need_extras']
+            prefix = 'season/{}/episode/{}'.format(snum, en)
+            img = data.get(prefix + '/images')
+            ext = data.get(prefix + '/external_ids')
+            if img:
+                ep['images'] = img
+            if ext:
+                ep['external_ids'] = ext
 
     def _episode_lang_fallback(self, show_id, episodes):
         """Fill missing episode names/overviews from English."""
@@ -297,12 +290,15 @@ class TmdbApi:
                     ep['overview'] = en_ep['overview']
 
     def get_episode(self, show_id, season_num, episode_num):
-        """Cache-first episode read, one API call on a miss or a failed prefetch batch."""
+        """Cache-first episode read, fetching the extras still missing in a batch."""
         show_id = str(show_id)
-        cached = _cache.get(show_id, {}).get('episodes', {}).get(
-            (season_num, episode_num)
-        )
-        if cached and not cached.get('_retry'):
+        episodes = _cache.get(show_id, {}).get('episodes', {})
+        cached = episodes.get((season_num, episode_num))
+        if cached and cached.get('_need_extras'):
+            self._fetch_episode_extras(
+                show_id, episodes, (season_num, episode_num)
+            )
+        if cached and not cached.get('_need_extras'):
             return cached
 
         data = self._get(
@@ -317,7 +313,7 @@ class TmdbApi:
         if not data:
             return cached
         if cached:
-            del cached['_retry']
+            del cached['_need_extras']
             cached['images'] = data.get('images', {})
             cached['external_ids'] = data.get('external_ids', {})
             return cached
